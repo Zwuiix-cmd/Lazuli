@@ -97,112 +97,155 @@ function apply_global_shading(string $content, array $antigenMap) : string
 	return $content;
 }
 
-function process_libraries(string $basePath, string $targetNamespace) : array
+/**
+ * @return array<string, string>
+ */
+function read_local_library(string $path) : array
 {
-	$libFiles = [];
-	$antigenMap = [];
-	$jsonPath = $basePath . DIRECTORY_SEPARATOR . 'libraries.json';
-
-	if (!file_exists($jsonPath)) {
-		return ['files' => $libFiles, 'map' => $antigenMap];
+	$files = [];
+	foreach (['virion.yml', 'LICENSE'] as $name) {
+		$content = @file_get_contents($path . '/' . $name);
+		if ($content === false) {
+			throw new RuntimeException("Cannot read {$name} from {$path}");
+		}
+		$files[$name] = $content;
 	}
 
-	$libraries = json_decode(file_get_contents($jsonPath), true);
-	if (!is_array($libraries)) {
-		echo format_text("    [!] Invalid libraries.json format.\n", Style::Yellow);
-		return ['files' => $libFiles, 'map' => $antigenMap];
+	$source = $path . '/src';
+	$iterator = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($source, FilesystemIterator::SKIP_DOTS));
+	foreach ($iterator as $file) {
+		if ($file->isFile() && $file->getExtension() === 'php') {
+			$relative = substr($file->getPathname(), strlen($source) + 1);
+			$content = file_get_contents($file->getPathname());
+			if ($content === false) {
+				throw new RuntimeException("Cannot read {$relative} from {$path}");
+			}
+			$files['src/' . str_replace('\\', '/', $relative)] = $content;
+		}
 	}
 
+	return $files;
+}
+
+/**
+ * @return array<string, string>
+ */
+function download_library(string $repo, string $version) : array
+{
+	$url = "https://codeload.github.com/{$repo}/zip/refs/tags/{$version}";
 	$context = stream_context_create([
 		'http' => [
-			'header' => "User-Agent: Lazuli-Compiler/1.0\r\n"
+			'header' => "User-Agent: Lazuli-Compiler/1.0\r\n",
+			'timeout' => 20,
 		]
 	]);
-
-	foreach ($libraries as $repo => $version) {
-		if (str_starts_with($version, 'http')) {
-			$url = $version;
-			$displayName = basename($url);
-		} else {
-			$url = "https://github.com/{$repo}/archive/refs/tags/{$version}.zip";
-			if ($version === 'main' || $version === 'master') {
-				$url = "https://github.com/{$repo}/archive/refs/heads/{$version}.zip";
-			}
-			$displayName = "$repo ($version)";
-		}
-
-		echo format_text("    -> Downloading library: ", Style::Dim) . format_text($displayName, Style::Cyan) . "\n";
-
-		$tmpZip = sys_get_temp_dir() . DIRECTORY_SEPARATOR . md5($url) . '.zip';
-		$zipData = @file_get_contents($url, false, $context);
-
-		if ($zipData === false) {
-			echo format_text("       [!] Failed to download from $url\n", Style::Red);
-			continue;
-		}
-
-		file_put_contents($tmpZip, $zipData);
+	$data = @file_get_contents($url, false, $context);
+	if ($data === false) {
+		throw new RuntimeException("Failed to download {$repo} {$version} from {$url}");
+	}
+	$temporary = tempnam(sys_get_temp_dir(), 'lazuli-');
+	if ($temporary === false) {
+		throw new RuntimeException('Failed to allocate a temporary ZIP file');
+	}
+	try {
 		$zip = new ZipArchive();
-
-		if ($zip->open($tmpZip) === true) {
-			$rootDir = '';
+		if (file_put_contents($temporary, $data) !== strlen($data) || $zip->open($temporary) !== true) {
+			throw new RuntimeException("Invalid ZIP for {$repo} {$version}");
+		}
+		try {
+			$files = [];
 			for ($i = 0; $i < $zip->numFiles; $i++) {
-				$stat = $zip->statIndex($i);
-				if (str_ends_with($stat['name'], 'virion.yml')) {
-					$rootDir = dirname($stat['name']);
-					$rootDir = $rootDir === '.' ? '' : $rootDir . '/';
-					break;
+				$name = $zip->getNameIndex($i);
+				if ($name === false || !str_contains($name, '/')) {
+					continue;
 				}
-			}
-
-			$virionYml = $zip->getFromName($rootDir . 'virion.yml');
-			if ($virionYml) {
-				$antigen = get_yaml_value($virionYml, 'antigen');
-				if ($antigen) {
-					$originalAntigen = trim($antigen, '\\');
-
-					$antigenClean = str_replace('-', '', $originalAntigen);
-
-					$newAntigen = trim($targetNamespace, '\\') . '\\Libs\\' . $antigenClean;
-
-					$antigenMap[$originalAntigen] = $newAntigen;
-
-					$antigenPath = str_replace('\\', '/', $antigenClean);
-
-					for ($i = 0; $i < $zip->numFiles; $i++) {
-						$stat = $zip->statIndex($i);
-						$fileName = $stat['name'];
-
-						if (str_starts_with($fileName, $rootDir . 'src/') && str_ends_with($fileName, '.php')) {
-							$content = $zip->getFromIndex($i);
-
-							$relativePath = substr($fileName, strlen($rootDir . 'src/'));
-							$cleanRelativePath = ltrim(str_replace('-', '', $relativePath), '/');
-
-							if (!str_starts_with($cleanRelativePath, $antigenPath . '/')) {
-								$newLocalPath = 'src/Libs/' . $antigenPath . '/' . $cleanRelativePath;
-							} else {
-								$newLocalPath = 'src/Libs/' . $cleanRelativePath;
-							}
-
-							$libFiles[$newLocalPath] = $content;
-						}
-					}
+				$relative = explode('/', $name, 2)[1];
+				if (!in_array($relative, ['virion.yml', 'LICENSE'], true)
+					&& !(str_starts_with($relative, 'src/') && str_ends_with($relative, '.php'))) {
+					continue;
 				}
-			} else {
-				echo format_text("       [!] virion.yml not found in $displayName.\n", Style::Yellow);
+				$content = $zip->getFromIndex($i);
+				if ($content === false || isset($files[$relative])) {
+					throw new RuntimeException("Cannot read {$relative} from {$repo} {$version}");
+				}
+				$files[$relative] = $content;
 			}
+			return $files;
+		} finally {
 			$zip->close();
-		} else {
-			echo format_text("       [!] Failed to read downloaded ZIP for $displayName.\n", Style::Red);
+		}
+	} finally {
+		unlink($temporary);
+	}
+}
+
+function process_libraries(string $basePath, string $targetNamespace) : array
+{
+	$json = @file_get_contents($basePath . '/libraries.json');
+	$libraries = $json !== false ? json_decode($json, true, flags: JSON_THROW_ON_ERROR) : null;
+	if (!is_array($libraries) || $libraries === []) {
+		throw new RuntimeException('Missing or invalid libraries.json');
+	}
+
+	$libFiles = [];
+	$licenses = [];
+	$antigenMap = [];
+	$localRemotePack = getenv('LAZULI_REMOTE_PACK_DIR');
+	foreach ($libraries as $repo => $version) {
+		if (!is_string($repo) || !preg_match('~^[\w.-]+/[\w.-]+$~D', $repo)
+			|| !is_string($version) || !preg_match('/^v?\d+\.\d+\.\d+$/D', $version)) {
+			throw new RuntimeException('Libraries must specify an owner/repository and a release tag');
 		}
 
-		@unlink($tmpZip);
+		echo format_text("    -> Loading library: {$repo} ({$version})\n", Style::Cyan);
+		$files = $repo === 'Zwuiix-cmd/remote-pack' && $localRemotePack !== false && $localRemotePack !== ''
+			? read_local_library($localRemotePack)
+			: download_library($repo, $version);
+
+		$antigen = get_yaml_value($files['virion.yml'] ?? '', 'antigen');
+		$sourceVersion = get_yaml_value($files['virion.yml'] ?? '', 'version');
+		if ($antigen === null || !preg_match('~^[A-Za-z_][A-Za-z_0-9]*(?:\\\\[A-Za-z_][A-Za-z_0-9]*)*$~D', $antigen)
+			|| $sourceVersion !== ltrim($version, 'v') || isset($antigenMap[$antigen]) || !isset($files['LICENSE'])) {
+			throw new RuntimeException("Invalid virion metadata or missing license for {$repo} {$version}");
+		}
+
+		$antigenMap[$antigen] = $targetNamespace . '\\Libs\\' . $antigen;
+		$antigenPath = str_replace('\\', '/', $antigen);
+		$count = 0;
+		foreach ($files as $relative => $content) {
+			if (!str_starts_with($relative, 'src/')) {
+				continue;
+			}
+			$path = substr($relative, strlen('src/'));
+			if (in_array('..', explode('/', $path), true) || str_contains($path, '\\')) {
+				throw new RuntimeException("Invalid PHP source path for {$repo}: {$relative}");
+			}
+			$target = 'src/Libs/' . (str_starts_with($path, $antigenPath . '/') ? $path : $antigenPath . '/' . $path);
+			if (isset($libFiles[$target])) {
+				throw new RuntimeException("Duplicate bundled file {$target}");
+			}
+			$libFiles[$target] = $content;
+			$count++;
+		}
+		if ($count === 0) {
+			throw new RuntimeException("No PHP sources found for {$repo} {$version}");
+		}
+		$licenses['licenses/' . $repo . '.txt'] = $files['LICENSE'];
+	}
+
+	foreach ([
+		'src/Libs/zwuiix/remotepack/RemotePack.php',
+		'src/Libs/zwuiix/remotepack/FetchPackAsyncTask.php',
+		'src/Libs/muqsit/simplepackethandler/SimplePacketHandler.php',
+	] as $required) {
+		if (!isset($libFiles[$required])) {
+			throw new RuntimeException("Required bundled source is missing: {$required}");
+		}
 	}
 
 	uksort($antigenMap, fn($a, $b) => strlen($b) <=> strlen($a));
 
-	return ['files' => $libFiles, 'map' => $antigenMap];
+	return ['files' => $libFiles, 'map' => $antigenMap, 'licenses' => $licenses];
 }
 
 function get_build_files(string $basePath) : array
@@ -239,6 +282,7 @@ function get_build_files(string $basePath) : array
 	if (file_exists($pluginYml)) {
 		$otherFiles['plugin.yml'] = $pluginYml;
 	}
+	$otherFiles['LICENSE'] = $basePath . DIRECTORY_SEPARATOR . 'LICENSE';
 
 	return ['php' => $phpFiles, 'other' => $otherFiles];
 }
@@ -311,7 +355,12 @@ echo format_text("  » Project Namespace : ", Style::Dim) . format_text($targetN
 echo format_text("  » Gathering files and injecting...\n", Style::Dim);
 
 $pluginData = get_build_files($basePath);
-$librariesData = process_libraries($basePath, $targetNamespace);
+try {
+	$librariesData = process_libraries($basePath, $targetNamespace);
+} catch (Throwable $e) {
+	fwrite(STDERR, format_text("[ERROR] " . $e->getMessage() . "\n", Style::Red));
+	exit(1);
+}
 
 $pluginPhpFiles = $pluginData['php'];
 $otherFiles = $pluginData['other'];
@@ -333,10 +382,10 @@ foreach ($allPhpFilesToShade as $localPath => $rawContent) {
 }
 
 echo format_text("  » Compiling Phar...", Style::Dim) . "\r";
-compile_phar($outputPath, $otherFiles, $finalVirtualFiles);
+compile_phar($outputPath, $otherFiles, $finalVirtualFiles + $librariesData['licenses']);
 
 $endTime = microtime(true);
-$totalFiles = count($otherFiles) + count($finalVirtualFiles);
+$totalFiles = count($otherFiles) + count($finalVirtualFiles) + count($librariesData['licenses']);
 
 echo str_repeat(" ", 60) . "\r";
 print_summary($outputPath, $totalFiles, $endTime - $startTime);

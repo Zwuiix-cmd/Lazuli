@@ -33,7 +33,7 @@ use pocketmine\command\CommandSender;
 use pocketmine\plugin\PluginBase;
 use pocketmine\utils\TextFormat;
 use Symfony\Component\Filesystem\Path;
-use zwuiix\extpack\ExtPack;
+use zwuiix\remotepack\RemotePack;
 use function count;
 use function implode;
 use function sprintf;
@@ -51,7 +51,7 @@ class Lazuli extends PluginBase
 		Registries::validate();
 		$this->getLogger()->notice(sprintf("%d blocks loaded", count(LazuliBlocks::getAll())));
 
-		ExtPack::fromPath(Path::join($this->getDataFolder(), "Lazuli.zip"));
+		RemotePack::fromPath(Path::join($this->getDataFolder(), "Lazuli.zip"));
 	}
 
 	/**
